@@ -1,0 +1,17 @@
+{
+  "notas": "Cadastre apenas empresas com contrato assinado e autorização formal. Entradas com ativo=false ou valido_ate expirado são ignoradas pelo artex-escopo sync.",
+  "empresas": [
+    {
+      "empresa": "Exemplo Lab Local",
+      "contrato_ref": "ENG-LAB-000",
+      "valido_ate": "2027-12-31",
+      "ativo": false,
+      "dominios": [
+        "exemplo.local"
+      ],
+      "ips_cidrs": [
+        "127.0.0.1/32"
+      ]
+    }
+  ]
+}

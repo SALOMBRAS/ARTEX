@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Gerenciador local de escopos autorizados para o ARTEX (Postgres artex-postgres-1)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+DEFAULT_FILE = Path("/home/curto-circuito/Documentos/DEV/artex/escopos/escopos-autorizados.json")
+DEFAULT_LINKS_FILE = Path("/home/curto-circuito/Documentos/DEV/artex/escopos/links.txt")
+CONTAINER = "artex-postgres-1"
+DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+DURATION_RE = re.compile(r"^(\d+)\s*([dhm])$", re.IGNORECASE)
+
+
+def sql_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def normalize_nkey(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+
+
+def normalize_domain(raw: str) -> str:
+    s = raw.strip()
+    if "://" in s:
+        s = urlparse(s).hostname or ""
+    s = s.split("/")[0].split(":")[0].lower().lstrip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    return s
+
+
+def parse_deadline(raw: str) -> dt.date:
+    s = raw.strip()
+    m = DURATION_RE.match(s)
+    if m:
+        qty = int(m.group(1))
+        unit = m.group(2).lower()
+        days = qty if unit == "d" else (qty * 30 if unit == "m" else max(1, (qty + 23) // 24))
+        return dt.date.today() + dt.timedelta(days=days)
+    if re.match(r"^\d{2}/\d{2}/\d{4}$", s):
+        dd, mm, yyyy = s.split("/")
+        return dt.date(int(yyyy), int(mm), int(dd))
+    return dt.date.fromisoformat(s)
+
+
+def import_links_txt(links_path: Path, json_path: Path) -> tuple[int, list[str]]:
+    if not links_path.is_file():
+        return 0, []
+    data = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {"empresas": []}
+    empresas = data.setdefault("empresas", [])
+    by_nkey = {normalize_nkey(str(e.get("empresa", ""))): e for e in empresas if isinstance(e, dict)}
+
+    imported = 0
+    errors: list[str] = []
+
+    for lineno, raw_line in enumerate(links_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Separa alvo e prazo usando o último ':' fora de http:// ou https://
+        rest_parts = [p.strip() for p in line.split("|")]
+        head = rest_parts[0]
+        # Ignora "://" ao procurar o separador ":"
+        masked = head.replace("://", "___")
+        sep_idx = masked.rfind(":")
+        if sep_idx == -1:
+            errors.append(f"{links_path.name}:{lineno}: falta ':' separando link e prazo ({line!r})")
+            continue
+        raw_target = head[:sep_idx].strip()
+        raw_deadline = head[sep_idx + 1 :].strip()
+        if not raw_target or not raw_deadline:
+            errors.append(f"{links_path.name}:{lineno}: link ou prazo vazio ({line!r})")
+            continue
+
+        try:
+            exp_date = parse_deadline(raw_deadline)
+        except ValueError:
+            errors.append(f"{links_path.name}:{lineno}: prazo inválido {raw_deadline!r} (use 30d, 2m, 24h, YYYY-MM-DD ou DD/MM/YYYY)")
+            continue
+
+        is_net = False
+        try:
+            if "/" in raw_target and "://" not in raw_target:
+                ipaddress.ip_network(raw_target, strict=False)
+                is_net = True
+            else:
+                ipaddress.ip_address(raw_target)
+                is_net = True
+        except ValueError:
+            is_net = False
+
+        if is_net:
+            target_key = raw_target
+            default_name = f"Rede {raw_target}"
+        else:
+            dom = normalize_domain(raw_target)
+            if not DOMAIN_RE.match(dom):
+                errors.append(f"{links_path.name}:{lineno}: domínio/IP inválido: {raw_target!r}")
+                continue
+            target_key = dom
+            default_name = dom
+
+        contrato_ref = rest_parts[1] if len(rest_parts) >= 2 and rest_parts[1] else f"AUTO-{normalize_nkey(target_key).upper()}"
+        empresa_name = rest_parts[2] if len(rest_parts) >= 3 and rest_parts[2] else default_name
+        nkey = normalize_nkey(empresa_name)
+
+        entry = by_nkey.get(nkey)
+        if entry is None:
+            entry = {
+                "empresa": empresa_name,
+                "contrato_ref": contrato_ref,
+                "valido_ate": exp_date.isoformat(),
+                "ativo": True,
+                "dominios": [],
+                "ips_cidrs": [],
+            }
+            empresas.append(entry)
+            by_nkey[nkey] = entry
+        else:
+            entry["contrato_ref"] = contrato_ref
+            entry["valido_ate"] = exp_date.isoformat()
+            entry["ativo"] = True
+
+        field = "ips_cidrs" if is_net else "dominios"
+        lst = entry.setdefault(field, [])
+        if raw_target not in lst and target_key not in lst:
+            lst.append(raw_target if is_net else target_key)
+        imported += 1
+
+    if errors:
+        return 0, errors
+
+    if imported > 0:
+        json_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return imported, []
+
+
+def load_and_validate(path: Path) -> tuple[list[dict], list[str]]:
+    if not path.is_file():
+        return [], [f"Arquivo não encontrado: {path}"]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        return [], [f"JSON inválido em {path}: {e}"]
+
+    empresas = data.get("empresas")
+    if not isinstance(empresas, list):
+        return [], ["Campo raiz 'empresas' deve ser uma lista."]
+
+    today = dt.date.today()
+    errors: list[str] = []
+    valid_entries: list[dict] = []
+
+    for idx, item in enumerate(empresas, start=1):
+        label = f"empresas[{idx}]"
+        if not isinstance(item, dict):
+            errors.append(f"{label}: deve ser objeto JSON")
+            continue
+
+        name = str(item.get("empresa", "")).strip()
+        ref = str(item.get("contrato_ref", "")).strip()
+        val_str = str(item.get("valido_ate", "")).strip()
+        ativo = bool(item.get("ativo", False))
+
+        if not name or not normalize_nkey(name):
+            errors.append(f"{label}: 'empresa' obrigatório")
+        if not ref:
+            errors.append(f"{label} ({name or '?'}): 'contrato_ref' obrigatório")
+
+        expired = False
+        try:
+            exp_date = dt.date.fromisoformat(val_str)
+            expired = exp_date < today
+        except ValueError:
+            errors.append(f"{label} ({name or '?'}): 'valido_ate' deve ser YYYY-MM-DD (recebido: {val_str!r})")
+
+        dominios: list[tuple[str, str]] = []
+        for raw_d in item.get("dominios", []) or []:
+            d = normalize_domain(str(raw_d))
+            if not DOMAIN_RE.match(d):
+                errors.append(f"{label} ({name}): domínio inválido: {raw_d!r}")
+            else:
+                dominios.append((str(raw_d).strip(), d))
+
+        redes: list[tuple[str, str, str]] = []
+        for raw_n in item.get("ips_cidrs", []) or []:
+            raw_s = str(raw_n).strip()
+            try:
+                if "/" in raw_s:
+                    net = ipaddress.ip_network(raw_s, strict=False)
+                    redes.append((raw_s, "cidr", str(net)))
+                else:
+                    ip = ipaddress.ip_address(raw_s)
+                    prefix = 32 if ip.version == 4 else 128
+                    redes.append((raw_s, "ip", f"{ip}/{prefix}"))
+            except ValueError:
+                errors.append(f"{label} ({name}): IP/CIDR inválido: {raw_n!r}")
+
+        valid_entries.append({
+            "empresa": name,
+            "nkey": normalize_nkey(name),
+            "contrato_ref": ref,
+            "valido_ate": val_str,
+            "ativo": ativo,
+            "expired": expired,
+            "dominios": dominios,
+            "redes": redes,
+        })
+
+    return valid_entries, errors
+
+
+def psql(sql: str) -> str:
+    proc = subprocess.run(
+        ["docker", "exec", "-i", CONTAINER, "psql", "-U", "artex", "-d", "artex", "-v", "ON_ERROR_STOP=1"],
+        input=sql,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
+    return proc.stdout
+
+
+def cmd_check(path: Path) -> int:
+    entries, errors = load_and_validate(path)
+    if errors:
+        print("Erros de validação:")
+        for e in errors:
+            print(f"  - {e}")
+        return 1
+    active = [e for e in entries if e["ativo"] and not e["expired"]]
+    skipped = len(entries) - len(active)
+    print(f"OK: {len(entries)} empresa(s) válidas ({len(active)} ativa(s), {skipped} inativa(s)/expirada(s)).")
+    return 0
+
+
+def cmd_list(path: Path) -> int:
+    entries, errors = load_and_validate(path)
+    print(f"=== Arquivo local: {path} ===")
+    if errors:
+        for e in errors:
+            print(f"  [ERRO] {e}")
+    for e in entries:
+        status = "ATIVA" if (e["ativo"] and not e["expired"]) else ("EXPIRADA" if e["expired"] else "INATIVA")
+        print(f"  - {e['empresa']} [{status}] contrato={e['contrato_ref']} ate={e['valido_ate']} "
+              f"dominios={len(e['dominios'])} ips={len(e['redes'])}")
+
+    print("\n=== Postgres (artex-postgres-1) ===")
+    try:
+        out = psql(
+            "SELECT c.id, c.name, s.kind, COALESCE(s.domain, s.net::text, s.value) AS alvo, "
+            "s.approved_by_operator AS aprovado, s.reason "
+            "FROM companies c LEFT JOIN company_scope s ON s.company_id = c.id ORDER BY c.id, s.id;"
+        )
+        print(out.strip())
+    except RuntimeError as exc:
+        print(f"Erro ao consultar Postgres: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_sync(path: Path, links_path: Path, apply: bool, approve: bool) -> int:
+    imported, link_errors = import_links_txt(links_path, path)
+    if link_errors:
+        print("Abortado — corrija os erros em links.txt antes de sincronizar:", file=sys.stderr)
+        for e in link_errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+    if imported > 0:
+        print(f"Importado(s) {imported} item(ns) de {links_path.name} -> {path.name}.")
+
+    entries, errors = load_and_validate(path)
+    if errors:
+        print("Abortado — corrija os erros antes de sincronizar:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    active = [e for e in entries if e["ativo"] and not e["expired"]]
+    if not active:
+        print("Nenhuma empresa ativa e dentro da validade para sincronizar.")
+        return 0
+
+    approved_sql = "true" if approve else "false"
+    stmts = ["BEGIN;"]
+    for e in active:
+        reason = f"Contrato {e['contrato_ref']} | valido ate {e['valido_ate']}"
+        stmts.append(
+            f"INSERT INTO companies (name, nkey) VALUES ({sql_quote(e['empresa'])}, {sql_quote(e['nkey'])}) "
+            f"ON CONFLICT (nkey) DO NOTHING;"
+        )
+        for raw_d, dom in e["dominios"]:
+            stmts.append(
+                f"INSERT INTO company_scope (company_id, kind, domain, raw, reason, approved_by_operator) "
+                f"SELECT id, 'domain', {sql_quote(dom)}, {sql_quote(raw_d)}, {sql_quote(reason)}, {approved_sql} "
+                f"FROM companies WHERE nkey = {sql_quote(e['nkey'])} "
+                f"ON CONFLICT (company_id, domain) DO NOTHING;"
+            )
+        for raw_n, kind, net in e["redes"]:
+            stmts.append(
+                f"INSERT INTO company_scope (company_id, kind, net, raw, reason, approved_by_operator) "
+                f"SELECT id, {sql_quote(kind)}, {sql_quote(net)}::cidr, {sql_quote(raw_n)}, {sql_quote(reason)}, {approved_sql} "
+                f"FROM companies WHERE nkey = {sql_quote(e['nkey'])} "
+                f"ON CONFLICT (company_id, net) DO NOTHING;"
+            )
+    stmts.append("COMMIT;")
+    sql = "\n".join(stmts) + "\n"
+
+    if not apply:
+        print("=== DRY-RUN (nada gravado; use --apply para gravar no Postgres) ===")
+        for e in active:
+            print(f"  + {e['empresa']} ({e['contrato_ref']}, ate {e['valido_ate']}): "
+                  f"{[d for _, d in e['dominios']]} {[n for _, _, n in e['redes']]} "
+                  f"(approved_by_operator={approve})")
+        return 0
+
+    try:
+        psql(sql)
+    except RuntimeError as exc:
+        print(f"Erro ao gravar no Postgres: {exc}", file=sys.stderr)
+        return 1
+    print(f"Sincronizado com sucesso: {len(active)} empresa(s) gravada(s) em companies/company_scope (approved_by_operator={approve}).")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Gerenciador local de escopos autorizados do ARTEX.")
+    p.add_argument("-f", "--file", type=Path, default=DEFAULT_FILE, help="Caminho do JSON de escopos")
+    p.add_argument("-l", "--links", type=Path, default=DEFAULT_LINKS_FILE, help="Caminho do links.txt simplificado")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="Valida links.txt e o JSON (contrato, validade, domínios/IPs)")
+    sub.add_parser("import", help="Puxa links.txt para escopos-autorizados.json")
+    sub.add_parser("list", help="Lista escopos do arquivo local e do Postgres")
+    sp_sync = sub.add_parser("sync", help="Puxa links.txt e sincroniza empresas ativas para o Postgres do ARTEX")
+    sp_sync.add_argument("--apply", action="store_true", help="Grava no Postgres (sem esta flag faz dry-run)")
+    sp_sync.add_argument("--approve", action="store_true", help="Marca approved_by_operator=true (padrão: false)")
+    sub.add_parser("path", help="Mostra os caminhos de links.txt e escopos-autorizados.json")
+
+    args = p.parse_args()
+    if args.cmd == "path":
+        print(f"links: {args.links}")
+        print(f"json:  {args.file}")
+        return 0
+    if args.cmd == "import":
+        imported, errs = import_links_txt(args.links, args.file)
+        if errs:
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+        print(f"OK: {imported} item(ns) sincronizado(s) de {args.links.name} -> {args.file.name}.")
+        return 0
+    if args.cmd == "check":
+        _, errs = import_links_txt(args.links, args.file)
+        if errs:
+            print("Erros em links.txt:")
+            for e in errs:
+                print(f"  - {e}")
+            return 1
+        return cmd_check(args.file)
+    if args.cmd == "list":
+        return cmd_list(args.file)
+    if args.cmd == "sync":
+        return cmd_sync(args.file, args.links, apply=args.apply, approve=args.approve)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,14 @@
+# Formato simples: <link ou IP/CIDR> : <prazo>
+# Prazos aceitos:
+#   30d        -> 30 dias a partir de hoje
+#   2m         -> 2 meses (60 dias)
+#   24h        -> 1 dia
+#   2027-01-31 -> data exata (YYYY-MM-DD)
+#   31/01/2027 -> data no formato BR (DD/MM/YYYY)
+#
+# Opcional: adicionar nome/contrato depois de |
+#   exemplo.local : 30d | ENG-001 | Minha Empresa
+#
+# Exemplos (linhas com # são ignoradas):
+# exemplo.local : 30d
+# 127.0.0.1/32 : 15d | ENG-LAB-001

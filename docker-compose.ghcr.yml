@@ -241,7 +241,10 @@ services:
     restart: unless-stopped
 
   artex-runner:
-    image: ghcr.io/baarai/artex-runner:${ARTEX_IMAGE_TAG:-0.7.3}
+    image: ${ARTEX_RUNNER_IMAGE:-ghcr.io/baarai/artex-runner:${ARTEX_IMAGE_TAG:-0.7.3}}
+    depends_on:
+      artex-proxy-rotator:
+        condition: service_healthy
     # The runner dials the engine socket (it is the one service that holds it)
     # and chowns each task's workspace and audit directories to the worker
     # (sandbox/docker.go), so it keeps CHOWN only, as the Helm runner does,
@@ -261,6 +264,8 @@ services:
       - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
       - ./data/tasks:/app/data/tasks
       - ./data/egress-audit:/app/data/egress-audit
+      # Runner-administrator stdio MCP profiles (image, command, args, env, memory).
+      - ./mcp-profiles.json:/etc/artex/mcp-profiles.json:ro
       # The key dir is deliberately NOT mounted here. The runner only needs the key
       # dir's HOST PATH (to refuse an extra bind that resolves into it); it derives
       # that from the data mount above, or from ARTEX_HOST_KEYS_ROOT, so jwt.key and
@@ -309,6 +314,7 @@ services:
       # Opt-in heavy worker memory profile (MiB > standard); unset disables heavy.
       ARTEX_WORKER_HEAVY_MEMORY_MIB: ${ARTEX_WORKER_HEAVY_MEMORY_MIB:-}
       ARTEX_MCP_MEMORY_BUDGET_MIB: ${ARTEX_MCP_MEMORY_BUDGET_MIB:-}
+      ARTEX_MCP_PROFILES_FILE: /etc/artex/mcp-profiles.json
       ARTEX_ADB_ENDPOINTS: ${ARTEX_ADB_ENDPOINTS:-}
       ARTEX_ADB_SERIAL: ${ARTEX_ADB_SERIAL:-}
       # Recording proxy on capture-net. While traffic capture is on, each task's
@@ -325,6 +331,30 @@ services:
       retries: 10
     logging: *default-logging
     restart: unless-stopped
+
+  artex-proxy-rotator:
+    image: artex-proxy-rotator:local
+    user: "1000:1000"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    networks:
+      - egress-net
+    environment:
+      ROTATOR_PROXY_FILE: /etc/artex/proxy-list.txt
+      ROTATOR_FALLBACK_DIRECT: ${ARTEX_PROXY_FALLBACK_DIRECT:-true}
+    secrets:
+      - source: proxy_list
+        target: /etc/artex/proxy-list.txt
+    healthcheck:
+      test: ["CMD", "/proxy-rotator", "-healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging: *default-logging
 
   # Images the runner instantiates per task. They are pulled with
   # `docker compose -f docker-compose.ghcr.yml --profile build-only pull`.
@@ -346,6 +376,10 @@ networks:
     name: ${ARTEX_CAPTURE_NET:-capture-net}
     driver: bridge
     internal: true
+
+secrets:
+  proxy_list:
+    file: ./proxy-list.txt
 
 volumes:
   pgdata:
